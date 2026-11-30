@@ -14,7 +14,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindow, GetWindowTextLengthW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
-    ShowWindow, GW_OWNER, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    ShowWindow, GW_OWNER, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOW, WM_CLOSE,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -523,6 +523,18 @@ pub fn raise_window(window: &super::window::WindowInfo) -> bool {
     unsafe { GetForegroundWindow() == hwnd }
 }
 
+/// The `ShowWindow` command that brings a window in this state on screen:
+/// restore when minimized, show when hidden, none when already shown.
+fn show_command(visible: bool, iconic: bool) -> Option<SHOW_WINDOW_CMD> {
+    if iconic {
+        Some(SW_RESTORE)
+    } else if !visible {
+        Some(SW_SHOW)
+    } else {
+        None
+    }
+}
+
 /// Focus a window by its handle.
 ///
 /// Uses multiple techniques to bring a window to the foreground since
@@ -550,12 +562,20 @@ fn focus_hwnd(hwnd: HWND) {
                 false
             };
 
-        // Restore if minimized
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            // Ensure window is visible
-            let _ = ShowWindow(hwnd, SW_SHOW);
+        // Restore a minimized window and show a hidden one; leave a shown
+        // window alone. The first `ShowWindow` of this process takes the
+        // show state of its STARTUPINFO instead of the one given, and an
+        // MCP server is started without a window (SW_HIDE): an
+        // unconditional SW_SHOW there hid the visible window it was asked
+        // to focus. The command is repeated once if the window is still
+        // not shown, since only that first call is replaced.
+        for _ in 0..2 {
+            let Some(cmd) =
+                show_command(IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool())
+            else {
+                break;
+            };
+            let _ = ShowWindow(hwnd, cmd);
         }
 
         // Bring to top and set foreground
@@ -570,5 +590,24 @@ fn focus_hwnd(hwnd: HWND) {
         if attached_to_foreground {
             let _ = AttachThreadInput(current_thread, foreground_thread, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod show_tests {
+    use super::*;
+
+    #[test]
+    fn a_shown_window_is_not_shown_again() {
+        // A ShowWindow on a shown window can only do harm: as the first
+        // call of a process started with SW_HIDE, it hides the window.
+        assert_eq!(show_command(true, false), None);
+    }
+
+    #[test]
+    fn a_minimized_window_is_restored_and_a_hidden_one_shown() {
+        assert_eq!(show_command(true, true), Some(SW_RESTORE));
+        assert_eq!(show_command(false, true), Some(SW_RESTORE));
+        assert_eq!(show_command(false, false), Some(SW_SHOW));
     }
 }
